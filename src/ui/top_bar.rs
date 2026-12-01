@@ -6,6 +6,11 @@ use ratatui::widgets::Paragraph;
 use crate::app::{App, MessagePaneView};
 use crate::ui::theme;
 
+enum DigestStatus {
+    Open,
+    Background,
+}
+
 /// What the top bar shows: where you are on the left, what is happening on the right.
 pub struct TopBar {
     guild: Option<String>,
@@ -18,8 +23,7 @@ pub struct TopBar {
     /// Label and animated bar of the load in progress, if any.
     active_load: Option<(String, String)>,
     loaded_messages: usize,
-    digest_window: Option<String>,
-    digest_status: Option<String>,
+    digest: Option<DigestStatus>,
 }
 
 impl TopBar {
@@ -48,26 +52,10 @@ impl TopBar {
                 .map(str::to_string)
                 .zip(app.active_load_progress_bar()),
             loaded_messages: app.messages.len(),
-            digest_window: app.digest.visible.then(|| {
-                app.digest.report.as_ref().map_or_else(
-                    || crate::digest::window_label(crate::digest::DEFAULT_WINDOW),
-                    |report| report.window.clone(),
-                )
-            }),
-            digest_status: if app.digest.visible && app.digest.waiting_for_channels.is_some() {
-                Some("Loading channels…".into())
-            } else if app.digest.job.is_some() {
-                Some("Generating…".into())
-            } else if app.digest.visible {
-                app.digest.report.as_ref().map(|report| {
-                    let time = format!("generated {}", report.generated_at);
-                    report
-                        .model
-                        .as_ref()
-                        .map_or_else(|| time.clone(), |model| format!("{model} · {time}"))
-                })
+            digest: if app.digest_visible() {
+                Some(DigestStatus::Open)
             } else {
-                None
+                app.digest.job.is_some().then_some(DigestStatus::Background)
             },
         }
     }
@@ -77,11 +65,8 @@ impl TopBar {
             Span::styled(" disctui ", theme::brand_chip()),
             Span::raw(" "),
         ];
-        if let Some(window) = &self.digest_window {
-            spans.extend([
-                Span::styled("Digest", theme::unread_name()),
-                Span::styled(format!(" › {window}"), theme::dim()),
-            ]);
+        if matches!(self.digest, Some(DigestStatus::Open)) {
+            spans.push(Span::styled("Digest", theme::unread_name()));
             return spans;
         }
         let Some(guild) = &self.guild else {
@@ -119,11 +104,12 @@ impl TopBar {
     }
 
     fn activity(&self) -> Vec<Span<'static>> {
-        if let Some(status) = &self.digest_status {
-            return vec![Span::styled(format!("{status} "), theme::dim())];
-        }
-        if self.digest_window.is_some() {
-            return Vec::new();
+        match self.digest {
+            Some(DigestStatus::Background) => {
+                return vec![Span::styled("Generating digest… ", theme::dim())];
+            }
+            Some(DigestStatus::Open) => return Vec::new(),
+            None => {}
         }
         if let Some((label, bar)) = &self.active_load {
             return vec![
@@ -145,10 +131,7 @@ impl TopBar {
 
 pub fn render(frame: &mut Frame, area: Rect, bar: &TopBar) {
     let activity = Line::from(bar.activity());
-    let mut activity_width = u16::try_from(activity.width()).unwrap_or(u16::MAX);
-    if bar.digest_window.is_some() {
-        activity_width = activity_width.min(area.width / 2);
-    }
+    let activity_width = u16::try_from(activity.width()).unwrap_or(u16::MAX);
     let [left, right] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(activity_width)]).areas(area);
 

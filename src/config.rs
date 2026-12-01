@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::ai::SummarizerBackend;
 use crate::ai::{claude, local};
 use crate::digest::Include;
+use crate::speech::Speaker;
 
 pub const NO_AI_BACKEND_HELP: &str =
     "No AI backend configured. Set ANTHROPIC_API_KEY, or ai_backend = \"local\" with ai_base_url";
@@ -26,6 +27,7 @@ pub struct AppConfig {
     pub digest_include: Vec<String>,
     /// File `disctui digest` writes when `--out` is not given.
     pub digest_out: Option<PathBuf>,
+    pub digest_speaker: Speaker,
 }
 
 impl Default for AppConfig {
@@ -39,6 +41,7 @@ impl Default for AppConfig {
             ai_api_key: None,
             digest_include: Vec::new(),
             digest_out: None,
+            digest_speaker: Speaker::default(),
         }
     }
 }

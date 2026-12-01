@@ -91,6 +91,7 @@ fn map_normal_mode(key: &KeyEvent, focus: FocusPane) -> Option<Action> {
         KeyCode::Char('R') => Some(Action::MarkAllRead),
         KeyCode::Char('s') => Some(Action::RequestSummary),
         KeyCode::Char('S') => Some(Action::RegenerateDigest),
+        KeyCode::Char('M') => Some(Action::OpenModelPicker),
         KeyCode::Char('m') | KeyCode::Esc => Some(Action::ShowMessages),
         _ => None,
     }

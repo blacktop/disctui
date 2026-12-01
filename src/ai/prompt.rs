@@ -8,12 +8,12 @@ pub fn build_system_prompt(channel_name: &str, user_name: &str) -> String {
         "You are a Discord conversation summarizer for channel #{channel_name}. \
          The user's name is \"{user_name}\". \
          Summarize the conversation concisely. \
-         Identify messages that may need {user_name}'s attention or reply. \
-         Focus on: direct mentions/questions to {user_name}, decisions that need input, \
-         action items, and important announcements. \
-         Be concise and factual. \
-         Respond ONLY with a JSON object (no markdown, no explanation) matching this schema:\n\
-         {RESPONSE_SCHEMA}"
+         Put general updates and announcements in the summary. Include an action item only when \
+         {user_name} has a specific request to answer, decision to make, or task to do. \
+         Use an empty action_items array when there are no such items. Each item must cite the \
+         exact bracketed message ID from the conversation. \
+         Return a JSON object with a concise headline string, a summary string, and an \
+         action_items array of objects with author, snippet, reason, and message_id strings."
     )
 }
 
@@ -68,6 +68,9 @@ pub fn parse_digest(text: &str, channel_id: &str) -> Result<ChannelDigest> {
 
     let raw: RawDigest = serde_json::from_str(json_str)
         .map_err(|e| eyre!("failed to parse digest JSON: {e}\nraw: {text}"))?;
+    if !raw.summary.chars().any(char::is_alphanumeric) {
+        return Err(eyre!("The model returned no readable summary"));
+    }
 
     let headline = match raw.headline.trim() {
         "" => headline_from_summary(&raw.summary),
@@ -110,19 +113,6 @@ pub fn extract_json(text: &str) -> &str {
     }
     trimmed
 }
-
-const RESPONSE_SCHEMA: &str = r#"{
-  "headline": "One line, at most 70 characters, naming the main topic",
-  "summary": "Brief 2-3 sentence summary of the conversation",
-  "action_items": [
-    {
-      "author": "username who posted the message",
-      "snippet": "relevant quote from the message",
-      "reason": "why this needs attention",
-      "message_id": "the [id] from the message line, e.g. m12 or 123456789"
-    }
-  ]
-}"#;
 
 #[derive(Deserialize)]
 pub struct RawDigest {
@@ -187,6 +177,16 @@ mod tests {
         let digest = parse_digest(json, "c1").unwrap();
         assert_eq!(digest.summary, "Quiet channel, nothing notable.");
         assert!(digest.todos.is_empty());
+    }
+
+    #[test]
+    fn rejects_punctuation_only_digest_summary() {
+        let error = parse_digest(
+            r#"{"headline":"...","summary":"|||\n...","action_items":[]}"#,
+            "c1",
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "The model returned no readable summary");
     }
 
     #[test]

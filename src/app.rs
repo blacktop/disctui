@@ -3,9 +3,13 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use ratatui::widgets::ListState;
+use tokio::sync::watch;
 
 use crate::action::{Action, Origin, PaneRow};
-use crate::digest::{DigestOptions, DigestReport, Include, PreparedDigest};
+use crate::ai::SummarizerBackend;
+use crate::digest::{
+    DigestOptions, DigestProgress, DigestReport, DigestTarget, Include, PreparedDigest,
+};
 use crate::effect::Effect;
 use crate::message_actions::{self, DesktopAction, LinkPicker, MessageCursor};
 use crate::model::{
@@ -13,6 +17,7 @@ use crate::model::{
     DIRECT_MESSAGES_GUILD_NAME, GuildMuteSettings, GuildSummary, LoadScope, MessageRow,
     sort_channels_for_sidebar,
 };
+use crate::speech::{Speaker, SpokenBrief};
 use crate::status::{Report, State};
 use crate::store::{self, Store};
 use crate::ui::media::AvatarStore;
@@ -84,11 +89,31 @@ pub struct DigestPaneState {
     pub visible: bool,
     pub list: ListState,
     pub report: Option<DigestReport>,
+    pub detail_scroll: u16,
+    pub detail_page: u16,
     pub job: Option<Instant>,
+    pub progress: Option<DigestProgress>,
     pub waiting_for_channels: Option<LoadScope>,
 }
 
 impl DigestPaneState {
+    pub fn is_loading(&self) -> bool {
+        self.job.is_some() || self.waiting_for_channels.is_some()
+    }
+
+    fn start(&mut self, job: Instant) {
+        self.job = Some(job);
+        self.progress = None;
+    }
+
+    fn finish(&mut self, report: DigestReport) {
+        self.job = None;
+        self.progress = None;
+        self.detail_scroll = 0;
+        self.list = ListState::default().with_selected(report.rows().next().map(|_| 0));
+        self.report = Some(report);
+    }
+
     fn move_selection(&mut self, delta: isize) {
         let count = self
             .report
@@ -96,10 +121,61 @@ impl DigestPaneState {
             .map_or(0, |report| report.rows().count());
         if count != 0 {
             let current = self.list.selected().unwrap_or_default();
-            self.list
-                .select(Some(current.saturating_add_signed(delta).min(count - 1)));
+            self.select_row(current.saturating_add_signed(delta).min(count - 1));
         }
     }
+
+    fn select_row(&mut self, index: usize) {
+        if self.list.selected() != Some(index) {
+            self.detail_scroll = 0;
+            self.list.select(Some(index));
+        }
+    }
+
+    fn cycle_section(&mut self, backwards: bool) {
+        if self.is_loading() {
+            return;
+        }
+        let Some(report) = &self.report else { return };
+        let sections: Vec<_> = report.sections().collect();
+        let Some(index) = sections
+            .iter()
+            .position(|(_, range)| range.contains(&self.list.selected().unwrap_or_default()))
+        else {
+            return;
+        };
+        let next = if backwards {
+            index
+                .checked_sub(1)
+                .unwrap_or(sections.len().saturating_sub(1))
+        } else {
+            (index + 1) % sections.len()
+        };
+        if let Some((_, range)) = sections.get(next) {
+            self.select_row(range.start);
+        }
+    }
+}
+
+pub struct ScopedDigest {
+    pub target: DigestTarget,
+    pub pane: DigestPaneState,
+    pub error: Option<String>,
+    pub brief: Option<SpokenBrief>,
+    work: Option<(Instant, watch::Sender<()>)>,
+}
+
+pub enum ModelPicker {
+    Loading {
+        job: Instant,
+        _cancel: watch::Sender<()>,
+    },
+    Ready {
+        models: Vec<String>,
+        selection: ListState,
+        confirm_visible: bool,
+    },
+    Failed(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +314,8 @@ pub struct App {
     pub message_scroll_offset: u16,
     pub message_cursor: MessageCursor,
     pub link_picker: Option<LinkPicker>,
+    pub ai_backend: Option<SummarizerBackend>,
+    pub model_picker: Option<ModelPicker>,
     desktop_pending: bool,
     desktop_notice: Option<(&'static str, Instant)>,
     /// Maximum valid scroll offset, computed during render.
@@ -247,6 +325,8 @@ pub struct App {
     pub message_pane_view: MessagePaneView,
     pub summary_state: SummaryPaneState,
     pub digest: DigestPaneState,
+    pub scoped_digest: Option<ScopedDigest>,
+    pub digest_speaker: Speaker,
     /// The configured digest whitelist. The sample digest ignores it.
     pub digest_include: Vec<Include>,
     pub input_text: String,
@@ -307,6 +387,8 @@ impl App {
             message_scroll_offset: 0,
             message_cursor: MessageCursor::default(),
             link_picker: None,
+            ai_backend: None,
+            model_picker: None,
             desktop_pending: false,
             desktop_notice: None,
             max_scroll: 0,
@@ -314,6 +396,8 @@ impl App {
             message_pane_view: MessagePaneView::Messages,
             summary_state: SummaryPaneState::default(),
             digest: DigestPaneState::default(),
+            scoped_digest: None,
+            digest_speaker: Speaker::default(),
             digest_include: Vec::new(),
             input_text: String::new(),
             current_username: "you".into(),
@@ -375,12 +459,21 @@ impl App {
         // Help popup is modal for input: keys only close it or quit. Whatever the
         // transport, the AI backend, or the control socket delivers still applies.
         if self.show_help {
-            let closes_help = matches!(action, Action::ToggleHelp | Action::Quit);
+            let closes_help = matches!(action, Action::ToggleHelp | Action::Quit)
+                || (self.scoped_digest.is_some() && matches!(action, Action::ShowMessages));
             match action.origin() {
                 Origin::Clock => return self.tick(),
                 Origin::Input if !closes_help => return Vec::new(),
                 Origin::Input | Origin::Delivered => {}
             }
+        }
+
+        if self.model_picker.is_some()
+            && action.origin() == Origin::Input
+            && !matches!(action, Action::Quit)
+        {
+            self.update_model_picker(&action);
+            return Vec::new();
         }
 
         if self.link_picker.is_some()
@@ -391,7 +484,13 @@ impl App {
         }
 
         match action {
-            Action::Quit => self.should_quit = true,
+            Action::Quit => {
+                self.model_picker = None;
+                self.scoped_digest = None;
+                self.should_quit = true;
+            }
+            Action::OpenModelPicker => return self.open_model_picker(),
+            Action::ModelsListed { job, result } => self.models_listed(job, result),
             Action::Tick => return self.tick(),
             // Sign-in actions only mean something while the prompt is up.
             Action::Resize { .. }
@@ -418,6 +517,16 @@ impl App {
                 self.start_load_scope(scope);
             }
             Action::LoadFailed { scope, message } => {
+                if self
+                    .scoped_digest
+                    .as_ref()
+                    .is_some_and(|digest| digest.pane.waiting_for_channels.as_ref() == Some(&scope))
+                    && !matches!(&scope, LoadScope::ChannelList(id) if self.has_channel_list(id))
+                    && let Some(digest) = &mut self.scoped_digest
+                {
+                    digest.pane.waiting_for_channels = None;
+                    digest.error = Some(format!("Could not load server channels: {message}"));
+                }
                 if self.digest.waiting_for_channels.as_ref() == Some(&scope) {
                     self.finish_load_scope(&scope);
                     if let LoadScope::ChannelList(id) = &scope
@@ -441,6 +550,8 @@ impl App {
                 self.finish_load_scope(&scope);
                 self.set_error(message);
             }
+            Action::FocusNext if self.digest.visible => self.digest.cycle_section(false),
+            Action::FocusPrev if self.digest.visible => self.digest.cycle_section(true),
             Action::FocusNext => self.focus = self.focus.next(),
             Action::FocusPrev => self.focus = self.focus.prev(),
             Action::SetFocus(pane) => self.focus = pane,
@@ -462,11 +573,19 @@ impl App {
             }
             Action::ClickRow(row) => return self.click_row(row),
             Action::ScrollUp(n) if self.digest.visible => {
-                self.digest
-                    .move_selection(-isize::try_from(n).unwrap_or(isize::MAX));
+                let step = n.min(self.digest.detail_page.max(1));
+                self.digest.detail_scroll = self.digest.detail_scroll.saturating_sub(step);
             }
             Action::ScrollDown(n) if self.digest.visible => {
-                self.digest
+                let step = n.min(self.digest.detail_page.max(1));
+                self.digest.detail_scroll = self.digest.detail_scroll.saturating_add(step);
+            }
+            Action::ScrollUp(n) if self.digest_visible() => {
+                self.active_digest_mut()
+                    .move_selection(-isize::try_from(n).unwrap_or(isize::MAX));
+            }
+            Action::ScrollDown(n) if self.digest_visible() => {
+                self.active_digest_mut()
                     .move_selection(isize::try_from(n).unwrap_or(isize::MAX));
             }
             Action::ScrollUp(n) => {
@@ -515,19 +634,48 @@ impl App {
                 self.focus = FocusPane::Messages;
             }
             Action::ToggleHelp => self.show_help = !self.show_help,
-            Action::ShowMessages if self.digest.visible => self.digest.visible = false,
+            Action::ShowMessages if self.digest_visible() => {
+                self.show_help = false;
+                self.close_digest();
+            }
             Action::ShowMessages | Action::JumpToTodoMessage => {
                 self.message_pane_view = MessagePaneView::Messages;
             }
             Action::ShowSummary => self.message_pane_view = MessagePaneView::Summary,
             Action::RequestSummary => return self.handle_request_summary(),
-            Action::RegenerateDigest => return self.request_digest(),
-            Action::DigestReady { job, report } => {
-                if self.digest.job == Some(job) {
-                    self.digest.job = None;
-                    self.digest.list =
-                        ListState::default().with_selected(report.rows().next().map(|_| 0));
-                    self.digest.report = Some(report);
+            Action::RegenerateDigest if self.digest.visible => return self.request_digest(),
+            Action::RegenerateDigest => return self.request_spoken_digest(),
+            Action::DigestProgress { job, progress } => {
+                if let Some(digest) = &mut self.scoped_digest
+                    && digest.pane.job == Some(job)
+                {
+                    digest.pane.progress = Some(progress);
+                } else if self.digest.job == Some(job) {
+                    self.digest.progress = Some(progress);
+                }
+            }
+            Action::DigestReady { job, report, brief } => {
+                return self.finish_digest(job, report, brief);
+            }
+            Action::DigestFailed { job, message } => {
+                if let Some(digest) = &mut self.scoped_digest
+                    && digest.pane.job == Some(job)
+                {
+                    digest.pane.job = None;
+                    digest.pane.progress = None;
+                    digest.work = None;
+                    digest.error = Some(message.into());
+                }
+            }
+            Action::DigestSpoken { job, result } => {
+                if let Some(digest) = &mut self.scoped_digest
+                    && digest
+                        .work
+                        .as_ref()
+                        .is_some_and(|(active, _)| *active == job)
+                {
+                    digest.work = None;
+                    digest.error = result.err().map(str::to_owned);
                 }
             }
             Action::SummarySelectNextTodo => self.summary_select_next(),
@@ -543,6 +691,7 @@ impl App {
                 self.current_username = username;
             }
             Action::TransportSessionExpired => {
+                self.scoped_digest = None;
                 self.finish_load_scope(&LoadScope::StartupConnect);
                 self.finish_load_scope(&LoadScope::GuildBootstrap);
                 #[cfg(feature = "experimental-discord")]
@@ -556,6 +705,16 @@ impl App {
                 self.set_error("Message session expired. Sign in again to continue.".into());
             }
             Action::TransportDisconnected(reason) => {
+                if let Some(digest) = &mut self.scoped_digest {
+                    if let Some(scope) = digest.pane.waiting_for_channels.take() {
+                        self.active_loads.remove(&scope);
+                    }
+                    if digest.pane.job.take().is_some() || digest.pane.report.is_none() {
+                        digest.error = Some("Discord disconnected while loading the digest".into());
+                    }
+                    digest.pane.progress = None;
+                    digest.work = None;
+                }
                 if let Some(scope) = self.digest.waiting_for_channels.take() {
                     self.finish_load_scope(&scope);
                 }
@@ -800,10 +959,12 @@ impl App {
         self.input_mode = InputMode::Normal;
         self.show_help = false;
         self.link_picker = None;
+        self.model_picker = None;
         if let Some(scope) = self.digest.waiting_for_channels.take() {
             self.finish_load_scope(&scope);
         }
         self.digest = DigestPaneState::default();
+        self.scoped_digest = None;
         self.connection_state = ConnectionState::Disconnected;
     }
 
@@ -1560,6 +1721,17 @@ impl App {
             self.digest.waiting_for_channels = None;
             effects.extend(self.request_digest());
         }
+        let scoped_ready = self
+            .scoped_digest
+            .as_ref()
+            .and_then(|digest| digest.pane.waiting_for_channels.as_ref())
+            .is_some_and(
+                |scope| matches!(scope, LoadScope::ChannelList(id) if self.has_channel_list(id)),
+            );
+        if scoped_ready && let Some(digest) = &mut self.scoped_digest {
+            digest.pane.waiting_for_channels = None;
+            effects.extend(self.request_spoken_digest());
+        }
         if !effects.is_empty() {
             return effects;
         }
@@ -2138,7 +2310,7 @@ impl App {
     fn can_act_on_messages(&self) -> bool {
         self.focus == FocusPane::Messages
             && self.message_pane_view == MessagePaneView::Messages
-            && !self.digest.visible
+            && !self.digest_visible()
     }
 
     fn cursor_message_index(&self) -> Option<usize> {
@@ -2232,6 +2404,79 @@ impl App {
         Vec::new()
     }
 
+    fn open_model_picker(&mut self) -> Vec<Effect> {
+        if !matches!(self.ai_backend, Some(SummarizerBackend::Local { .. })) {
+            self.set_error("The model picker needs an OpenAI-compatible backend".into());
+            return Vec::new();
+        }
+        let job = Instant::now();
+        let (cancel_sender, cancel) = watch::channel(());
+        self.model_picker = Some(ModelPicker::Loading {
+            job,
+            _cancel: cancel_sender,
+        });
+        vec![Effect::ListModels { job, cancel }]
+    }
+
+    fn models_listed(&mut self, job: Instant, result: Result<Vec<String>, &'static str>) {
+        if !matches!(self.model_picker, Some(ModelPicker::Loading { job: loading, .. }) if loading == job)
+        {
+            return;
+        }
+        self.model_picker = Some(match result {
+            Ok(models) => {
+                let current = self.ai_backend.as_ref().map(SummarizerBackend::label);
+                let selected = models
+                    .iter()
+                    .position(|id| Some(id) == current.as_ref())
+                    .unwrap_or_default();
+                let selection = ListState::default().with_selected(Some(selected));
+                ModelPicker::Ready {
+                    models,
+                    selection,
+                    confirm_visible: false,
+                }
+            }
+            Err(error) => ModelPicker::Failed(error),
+        });
+    }
+
+    fn update_model_picker(&mut self, action: &Action) {
+        if matches!(action, Action::ShowMessages) {
+            self.model_picker = None;
+            return;
+        }
+        let Some(ModelPicker::Ready {
+            models,
+            selection,
+            confirm_visible,
+        }) = &mut self.model_picker
+        else {
+            return;
+        };
+        let delta = match action {
+            Action::MoveUp => -1,
+            Action::MoveDown => 1,
+            Action::ScrollUp(count) => -isize::try_from(*count).unwrap_or(isize::MAX),
+            Action::ScrollDown(count) => isize::try_from(*count).unwrap_or(isize::MAX),
+            Action::JumpTop => isize::MIN,
+            Action::JumpBottom => isize::MAX,
+            Action::OpenSelected if *confirm_visible => {
+                if let Some(next) = selection.selected().and_then(|index| models.get(index))
+                    && let Some(SummarizerBackend::Local { model, .. }) = &mut self.ai_backend
+                {
+                    model.clone_from(next);
+                    self.model_picker = None;
+                    self.status_error = None;
+                    self.desktop_notice = Some(("Model selected", Instant::now()));
+                }
+                return;
+            }
+            _ => return,
+        };
+        move_list_selection(selection, models.len(), delta);
+    }
+
     fn start_desktop_action(&mut self, action: DesktopAction) -> Vec<Effect> {
         if self.desktop_pending {
             self.set_error("A clipboard or browser request is already running".into());
@@ -2244,7 +2489,18 @@ impl App {
 
     fn click_row(&mut self, row: PaneRow) -> Vec<Effect> {
         match row {
-            PaneRow::Digest if !self.digest.visible => {
+            PaneRow::DigestReport(index) if self.digest.visible && !self.digest.is_loading() => {
+                if self
+                    .digest
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| report.rows().nth(index).is_some())
+                {
+                    self.digest.select_row(index);
+                }
+                Vec::new()
+            }
+            PaneRow::Digest if !self.digest_visible() => {
                 self.input_mode = InputMode::Normal;
                 self.focus = FocusPane::Guilds;
                 self.digest.rail_selected = true;
@@ -2253,7 +2509,7 @@ impl App {
             PaneRow::Guild(index) if let Some(guild) = self.guilds.get(index) => {
                 let already_open = self.selected_guild_id.as_ref() == Some(&guild.id);
                 self.input_mode = InputMode::Normal;
-                self.digest.visible = false;
+                self.close_digest();
                 self.digest.rail_selected = false;
                 self.guild_state.select(Some(index));
                 if already_open {
@@ -2292,8 +2548,9 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        if self.digest.visible {
-            self.digest.move_selection(if delta < 0 { -1 } else { 1 });
+        if self.digest_visible() {
+            self.active_digest_mut()
+                .move_selection(if delta < 0 { -1 } else { 1 });
             return;
         }
 
@@ -2343,8 +2600,8 @@ impl App {
     }
 
     fn jump_to_boundary(&mut self, to_top: bool) {
-        if self.digest.visible {
-            self.digest
+        if self.digest_visible() {
+            self.active_digest_mut()
                 .move_selection(if to_top { isize::MIN } else { isize::MAX });
             return;
         }
@@ -2380,9 +2637,13 @@ impl App {
     }
 
     fn open_selected(&mut self) -> Vec<Effect> {
-        if self.digest.visible {
-            let channel_id = self.digest.list.selected().and_then(|index| {
-                self.digest
+        if self.digest_visible() {
+            let digest = self.active_digest();
+            if digest.is_loading() {
+                return Vec::new();
+            }
+            let channel_id = digest.list.selected().and_then(|index| {
+                digest
                     .report
                     .as_ref()?
                     .rows()
@@ -2413,6 +2674,163 @@ impl App {
 
     fn has_channel_list(&self, guild_id: &str) -> bool {
         self.guild_channels.contains_key(guild_id) && !self.partial_channel_lists.contains(guild_id)
+    }
+
+    pub fn digest_visible(&self) -> bool {
+        self.digest.visible || self.scoped_digest.is_some()
+    }
+
+    pub fn digest_loading(&self) -> bool {
+        self.digest_visible() && self.active_digest().is_loading()
+    }
+
+    pub fn active_digest(&self) -> &DigestPaneState {
+        self.scoped_digest
+            .as_ref()
+            .map_or(&self.digest, |digest| &digest.pane)
+    }
+
+    fn active_digest_mut(&mut self) -> &mut DigestPaneState {
+        self.scoped_digest
+            .as_mut()
+            .map_or(&mut self.digest, |digest| &mut digest.pane)
+    }
+
+    fn close_digest(&mut self) {
+        self.scoped_digest = None;
+        self.digest.visible = false;
+    }
+
+    fn spoken_digest_target(&self) -> Option<DigestTarget> {
+        let guild = self.selected_guild_id.as_deref()?;
+        let guild = self.guilds.iter().find(|entry| entry.id == guild)?;
+        let channel = match self.focus {
+            FocusPane::Guilds if guild.id != DIRECT_MESSAGES_GUILD_ID => None,
+            FocusPane::Channels | FocusPane::Messages => Some(
+                self.find_channel(self.selected_channel_id.as_deref()?)?
+                    .clone(),
+            ),
+            FocusPane::Guilds | FocusPane::Input => return None,
+        };
+        Some(DigestTarget {
+            guild: guild.clone(),
+            channel,
+        })
+    }
+
+    fn request_spoken_digest(&mut self) -> Vec<Effect> {
+        if !matches!(
+            self.connection_state,
+            ConnectionState::Connected | ConnectionState::MockTransport
+        ) {
+            self.set_error("Connect to Discord to generate a scoped digest".into());
+            return Vec::new();
+        }
+        if self.scoped_digest.is_none() {
+            let Some(target) = self.spoken_digest_target() else {
+                self.set_error(
+                    if self.focus == FocusPane::Guilds {
+                        "Open a server first, then press Shift+S"
+                    } else {
+                        "Open a channel first, then press Shift+S"
+                    }
+                    .into(),
+                );
+                return Vec::new();
+            };
+            self.scoped_digest = Some(ScopedDigest {
+                target,
+                pane: DigestPaneState::default(),
+                error: None,
+                brief: None,
+                work: None,
+            });
+        }
+        let Some(digest) = &self.scoped_digest else {
+            return Vec::new();
+        };
+        if digest.pane.job.is_some() || digest.pane.waiting_for_channels.is_some() {
+            return Vec::new();
+        }
+        let target = &digest.target;
+        let sample = self.connection_state == ConnectionState::MockTransport;
+        let needs_channels = target.channel.is_none() && !self.has_channel_list(&target.guild.id);
+        let scope =
+            (needs_channels && !sample).then(|| LoadScope::ChannelList(target.guild.id.clone()));
+        let request = scope.is_none().then(|| {
+            let sample_channels;
+            let (channels, username) = if sample && needs_channels {
+                sample_channels = HashMap::from([(
+                    target.guild.id.clone(),
+                    crate::transport::mock::channels(&target.guild.id),
+                )]);
+                (
+                    &sample_channels,
+                    crate::transport::mock::USER_NAME.to_owned(),
+                )
+            } else {
+                (&self.guild_channels, self.current_username.clone())
+            };
+            PreparedDigest::scoped(target, channels, username)
+        });
+        let Some(digest) = &mut self.scoped_digest else {
+            return Vec::new();
+        };
+        digest.work = None;
+        digest.error = None;
+        if let Some(LoadScope::ChannelList(guild_id)) = scope {
+            let scope = LoadScope::ChannelList(guild_id.clone());
+            digest.pane.waiting_for_channels = Some(scope.clone());
+            return if self.active_loads.insert(scope) {
+                vec![Effect::LoadChannels { guild_id }]
+            } else {
+                Vec::new()
+            };
+        }
+        let Some(request) = request else {
+            return Vec::new();
+        };
+        let job = Instant::now();
+        let (sender, cancel) = watch::channel(());
+        digest.pane.start(job);
+        digest.work = Some((job, sender));
+        vec![Effect::GenerateDigest {
+            job,
+            request,
+            cancel: Some(cancel),
+        }]
+    }
+
+    fn finish_digest(
+        &mut self,
+        job: Instant,
+        report: DigestReport,
+        brief: Option<SpokenBrief>,
+    ) -> Vec<Effect> {
+        let Some(brief) = brief else {
+            if self.digest.job == Some(job) {
+                self.digest.finish(report);
+            }
+            return Vec::new();
+        };
+        let Some(digest) = &mut self.scoped_digest else {
+            return Vec::new();
+        };
+        if digest.pane.job != Some(job) {
+            return Vec::new();
+        }
+        digest.pane.finish(report);
+        let text = brief.script();
+        digest.brief = Some(brief);
+        let Some((_, cancel)) = &digest.work else {
+            return Vec::new();
+        };
+        vec![Effect::SpeakDigest {
+            job,
+            text,
+            speaker: self.digest_speaker,
+            cancel: cancel.subscribe(),
+        }]
     }
 
     fn request_digest(&mut self) -> Vec<Effect> {
@@ -2479,8 +2897,12 @@ impl App {
         };
         let request = PreparedDigest::new(&self.guilds, channels, &options, user_name);
         let job = Instant::now();
-        self.digest.job = Some(job);
-        vec![Effect::GenerateDigest { job, request }]
+        self.digest.start(job);
+        vec![Effect::GenerateDigest {
+            job,
+            request,
+            cancel: None,
+        }]
     }
 
     /// What the terminal should know about this session (OSC 7501).
@@ -2510,10 +2932,10 @@ impl App {
             }
             None => {}
         }
-        if self.digest.waiting_for_channels.is_some() && self.digest.visible {
+        if self.active_digest().waiting_for_channels.is_some() && self.digest_visible() {
             return Report::new(State::Working, "Loading channels for digest");
         }
-        if self.digest.job.is_some() {
+        if self.active_digest().job.is_some() {
             return Report::new(State::Working, "Generating digest");
         }
         if self.summary_state.in_flight {
@@ -2540,6 +2962,7 @@ impl App {
     /// Open a channel by id, from `--open` or the control socket. If its server has
     /// not loaded yet, keep the request and retry on later ticks.
     fn request_open_channel(&mut self, channel_id: String) -> Vec<Effect> {
+        self.scoped_digest = None;
         self.pending_open_channel = Some(PendingOpen {
             channel_id,
             ticks_waited: 0,
@@ -2620,7 +3043,7 @@ impl App {
         };
         self.channel_state.select(Some(channel_index));
         self.session_restore_pending = false;
-        self.digest.visible = false;
+        self.close_digest();
         self.digest.rail_selected = false;
         effects.extend(self.select_channel());
         Some(effects)
@@ -3626,6 +4049,77 @@ mod tests {
             });
         }
         app
+    }
+
+    #[tokio::test]
+    async fn switching_channels_cancels_old_digest_and_escape_stops_speech() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = app_with_all_mock_channels();
+        let press = |code, mods| Event::Key(KeyEvent::new(code, mods));
+        let shortcut = press(KeyCode::Char('S'), KeyModifiers::SHIFT);
+        app.update(Action::OpenChannel("c1".into()));
+        let action = crate::map_runtime_event(&shortcut, &mut app).unwrap();
+        let Some(Effect::GenerateDigest {
+            job,
+            request,
+            cancel: Some(cancel),
+        }) = app.update(action).into_iter().next()
+        else {
+            unreachable!("an open channel should produce a digest request");
+        };
+        assert_eq!(
+            app.scoped_digest
+                .as_ref()
+                .unwrap()
+                .target
+                .channel
+                .as_ref()
+                .unwrap()
+                .id,
+            "c1"
+        );
+        app.update(Action::OpenChannel("c20".into()));
+        assert!(cancel.has_changed().is_err());
+        let (report, brief) = request
+            .generate_with_brief(crate::digest::HistorySource::Mock, None, |_| {})
+            .await;
+        assert_eq!(
+            report.servers.first().unwrap().channels.first().unwrap().id,
+            "c1"
+        );
+        assert!(
+            app.update(Action::DigestReady { job, report, brief })
+                .is_empty()
+        );
+        assert!(!app.digest_visible());
+
+        app.focus = FocusPane::Guilds;
+        let action = crate::map_runtime_event(&shortcut, &mut app).unwrap();
+        let Some(Effect::GenerateDigest { job, request, .. }) =
+            app.update(action).into_iter().next()
+        else {
+            unreachable!("the current server should produce a digest request");
+        };
+        let target = &app.scoped_digest.as_ref().unwrap().target;
+        assert_eq!(target.guild.id, "g3");
+        assert!(target.channel.is_none());
+        let (report, brief) = request
+            .generate_with_brief(crate::digest::HistorySource::Mock, None, |_| {})
+            .await;
+        let Some(Effect::SpeakDigest { cancel, .. }) = app
+            .update(Action::DigestReady { job, report, brief })
+            .into_iter()
+            .next()
+        else {
+            unreachable!("a finished scoped digest should play once");
+        };
+        let exit =
+            crate::map_runtime_event(&press(KeyCode::Esc, KeyModifiers::NONE), &mut app).unwrap();
+        app.update(exit);
+        assert!(cancel.has_changed().is_err());
+        assert!(!app.digest_visible());
+        assert_eq!(app.selected_channel_id.as_deref(), Some("c20"));
     }
 
     #[test]

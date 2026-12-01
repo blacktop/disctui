@@ -6,12 +6,19 @@ use ratatui::widgets::Paragraph;
 use crate::app::{App, ConnectionState, FocusPane, InputMode, MessagePaneView};
 use crate::ui::theme;
 
+#[derive(Clone, Copy)]
+enum DigestView {
+    Daily,
+    Scoped,
+    Loading,
+}
+
 /// The footer: current mode, the keys that matter right now, and the connection.
 pub struct Footer {
     mode: InputMode,
     focus: FocusPane,
     summary_view: bool,
-    digest_view: bool,
+    digest_view: Option<DigestView>,
     /// The sign-in prompt is up; it lists its own keys.
     signing_in: bool,
     account: Option<String>,
@@ -27,7 +34,13 @@ impl Footer {
             mode: app.input_mode,
             focus: app.focus,
             summary_view: app.message_pane_view == MessagePaneView::Summary,
-            digest_view: app.digest.visible,
+            digest_view: if app.digest_loading() {
+                Some(DigestView::Loading)
+            } else if app.scoped_digest.is_some() {
+                Some(DigestView::Scoped)
+            } else {
+                app.digest.visible.then_some(DigestView::Daily)
+            },
             signing_in: app.has_sign_in(),
             account: app.browser_account().map(str::to_owned),
             connection: app.connection_state,
@@ -44,7 +57,7 @@ impl Footer {
         if self.signing_in {
             return Span::styled(" SIGN IN ", theme::mode_chip());
         }
-        if self.digest_view {
+        if self.digest_view.is_some() {
             return Span::styled(" DIGEST ", theme::mode_chip());
         }
         match self.mode {
@@ -59,12 +72,31 @@ impl Footer {
         if self.signing_in {
             return Vec::new();
         }
-        if self.digest_view {
+        if let Some(view) = self.digest_view {
+            let navigate = ("j/k", "move");
+            let back = ("esc", "back");
+            let (first, last) = match view {
+                DigestView::Scoped => (back, navigate),
+                DigestView::Daily => {
+                    return vec![
+                        back,
+                        ("tab", "sections"),
+                        ("enter", "open"),
+                        navigate,
+                        ("pgup/dn", "read"),
+                        ("S", "regenerate"),
+                        ("M", "model"),
+                        ("?", "help"),
+                    ];
+                }
+                DigestView::Loading => return vec![back, ("?", "help")],
+            };
             return vec![
-                ("j/k", "move"),
+                first,
                 ("enter", "open"),
-                ("esc", "back"),
+                last,
                 ("S", "regenerate"),
+                ("M", "model"),
                 ("?", "help"),
             ];
         }
@@ -97,7 +129,13 @@ impl Footer {
             }
         };
         // Least important last: hints are dropped from the end when space runs out.
-        hints.extend([("?", "help"), ("q", "quit"), ("tab", "pane")]);
+        hints.extend([
+            ("S", "spoken digest"),
+            ("M", "model"),
+            ("?", "help"),
+            ("q", "quit"),
+            ("tab", "pane"),
+        ]);
         match self.connection {
             ConnectionState::Disconnected => hints.insert(0, ("C", "retry connection")),
             ConnectionState::MockTransport => {
@@ -185,7 +223,7 @@ mod tests {
             mode,
             focus,
             summary_view: false,
-            digest_view: false,
+            digest_view: None,
             signing_in: false,
             account: None,
             connection,

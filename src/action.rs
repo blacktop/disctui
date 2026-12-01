@@ -47,6 +47,11 @@ pub enum Action {
     },
     CopyMessage,
     OpenMessageLink,
+    OpenModelPicker,
+    ModelsListed {
+        job: Instant,
+        result: Result<Vec<String>, &'static str>,
+    },
     DesktopFinished(Result<&'static str, &'static str>),
     LoadStarted(LoadScope),
     LoadFailed {
@@ -146,9 +151,22 @@ pub enum Action {
     SummaryReady(ChannelDigest),
     SummaryFailed(String),
     RegenerateDigest,
+    DigestProgress {
+        job: Instant,
+        progress: crate::digest::DigestProgress,
+    },
     DigestReady {
         job: Instant,
         report: DigestReport,
+        brief: Option<crate::speech::SpokenBrief>,
+    },
+    DigestFailed {
+        job: Instant,
+        message: &'static str,
+    },
+    DigestSpoken {
+        job: Instant,
+        result: Result<(), &'static str>,
     },
     AvatarFinished {
         url: String,
@@ -161,6 +179,7 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneRow {
     Digest,
+    DigestReport(usize),
     Guild(usize),
     Channel(usize),
     Message(usize),
@@ -202,6 +221,7 @@ impl Action {
             | Self::SelectMessage { .. }
             | Self::CopyMessage
             | Self::OpenMessageLink
+            | Self::OpenModelPicker
             | Self::EnterInsert
             | Self::ExitInsert
             | Self::ToggleHelp
@@ -241,7 +261,11 @@ impl Action {
             | Self::MessageRemoved { .. }
             | Self::SummaryReady(_)
             | Self::SummaryFailed(_)
+            | Self::DigestProgress { .. }
             | Self::DigestReady { .. }
+            | Self::ModelsListed { .. }
+            | Self::DigestFailed { .. }
+            | Self::DigestSpoken { .. }
             | Self::AvatarFinished { .. }
             | Self::DesktopFinished(_)
             | Self::Error(_) => Origin::Delivered,

@@ -31,6 +31,7 @@ pub struct MouseTargets {
     channels: Rect,
     channel_viewport: (u16, usize),
     main: Rect,
+    digest_index: Rect,
     rows: Vec<(Rect, PaneRow)>,
 }
 
@@ -76,8 +77,10 @@ pub fn mouse_action(app: &App, event: MouseEvent) -> Option<Action> {
                 app.channel_state.selected(),
             ),
         })
+    } else if targets.digest_index.contains(point) {
+        Some(if up { Action::MoveUp } else { Action::MoveDown })
     } else if targets.main.contains(point) {
-        Some(match (app.digest.visible, app.message_pane_view, up) {
+        Some(match (app.digest_visible(), app.message_pane_view, up) {
             (false, MessagePaneView::Summary, true) => Action::SummarySelectPrevTodo,
             (false, MessagePaneView::Summary, false) => Action::SummarySelectNextTodo,
             (_, _, true) => Action::ScrollUp(3),
@@ -123,6 +126,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             None,
         );
         account_area
+    } else if app.digest_loading() {
+        app.message_cursor.visible = None;
+        digest::render_loading(frame, body, app);
+        frame.area()
+    } else if app.digest.visible {
+        app.message_cursor.visible = None;
+        digest::render_daily(frame, body, &mut app.digest, &mut app.mouse_targets);
+        frame.area()
     } else {
         if !(app.has_sign_in() && app.guilds.is_empty()) {
             render_panes(frame, body, app);
@@ -135,6 +146,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         popup::render_sign_in(frame, popup_area, sign_in);
     } else if app.show_help {
         popup::render_help(frame, frame.area());
+    } else if let Some(picker) = &mut app.model_picker {
+        let current = app
+            .ai_backend
+            .as_ref()
+            .map(crate::ai::SummarizerBackend::label);
+        popup::render_model_picker(frame, frame.area(), picker, current.as_deref());
     } else if let Some(picker) = &mut app.link_picker {
         popup::render_link_picker(frame, frame.area(), picker);
     }
@@ -143,7 +160,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 /// Servers, channels, and the message pane with its composer.
 fn render_panes(frame: &mut Frame, body: Rect, app: &mut App) {
     app.message_cursor.visible = None;
-    let [guild_area, channel_area, main_area] = if app.digest.visible {
+    let digest_visible = app.digest_visible();
+    let [guild_area, channel_area, main_area] = if digest_visible {
         Layout::horizontal([
             Constraint::Length(9),
             Constraint::Length(0),
@@ -161,19 +179,17 @@ fn render_panes(frame: &mut Frame, body: Rect, app: &mut App) {
         guild_area,
         &app.guilds,
         &mut app.guild_state,
-        app.focus == FocusPane::Guilds && !app.digest.visible,
+        app.focus == FocusPane::Guilds && !digest_visible,
         guild_pane_loading_bar.as_deref(),
-        app.selected_guild_id
-            .as_deref()
-            .filter(|_| !app.digest.visible),
+        app.selected_guild_id.as_deref().filter(|_| !digest_visible),
         &mut app.avatars,
         Some(&app.digest),
         Some(&mut app.mouse_targets.rows),
     );
 
-    if app.digest.visible {
+    if digest_visible {
         app.mouse_targets.main = main_area;
-        digest::render(frame, main_area, &mut app.digest);
+        digest::render_view(frame, main_area, app);
         return;
     }
 
@@ -324,6 +340,62 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn model_picker_opens_from_digest_and_changes_the_session_model() {
+        use crate::ai::SummarizerBackend;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = app_reading_general();
+        app.digest.visible = true;
+        app.ai_backend = Some(SummarizerBackend::Local {
+            base_url: "http://localhost:1234/v1".into(),
+            model: "thinkingmachines/inkling-2-mini".into(),
+            api_key: None,
+        });
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        let shortcut = key(KeyCode::Char('M'), KeyModifiers::SHIFT);
+        let action = crate::map_runtime_event(&shortcut, &mut app).unwrap();
+        let Some(Effect::ListModels { job, .. }) = app.update(action).into_iter().next() else {
+            unreachable!("the shortcut should request the model catalog");
+        };
+        app.update(Action::ModelsListed {
+            job,
+            result: Ok(vec![
+                "qwen/qwen3.8-27b".into(),
+                "thinkingmachines/inkling-2-mini".into(),
+            ]),
+        });
+        let rows = render_rows(&mut app, 84, 24);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("thinkingmachines/inkling-2-mini · current"))
+        );
+        assert!(rows.iter().any(|row| row.contains("qwen/qwen3.8-27b")));
+        let up = crate::map_runtime_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut app).unwrap();
+        app.update(up);
+        render_rows(&mut app, 18, 4);
+        let enter =
+            crate::map_runtime_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut app).unwrap();
+        app.update(enter);
+        assert!(
+            app.model_picker.is_some(),
+            "a hidden choice must not be confirmed"
+        );
+        render_rows(&mut app, 84, 24);
+        let enter =
+            crate::map_runtime_event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut app).unwrap();
+        app.update(enter);
+        assert!(app.model_picker.is_none());
+        assert!(app.digest.visible);
+        assert_eq!(
+            app.ai_backend
+                .as_ref()
+                .map(SummarizerBackend::label)
+                .as_deref(),
+            Some("qwen/qwen3.8-27b")
+        );
     }
 
     fn send_mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) -> Vec<Effect> {
@@ -709,41 +781,238 @@ mod tests {
         }
     }
 
+    fn dense_daily_fixture(mut report: crate::digest::DigestReport) -> crate::digest::DigestReport {
+        let example = report.needs_you.first().unwrap().clone();
+        for index in 3..=20 {
+            let mut item = example.clone();
+            item.channel = "#A channel name long enough to overwhelm the preview".into();
+            item.message_id = format!("followup-{index}");
+            item.snippet = format!("Follow-up {index} has a clear next action.");
+            report.needs_you.push(item);
+        }
+        let channel = report
+            .servers
+            .first_mut()
+            .unwrap()
+            .channels
+            .first_mut()
+            .unwrap();
+        channel.headline = Some("One line, at most 70 characters".into());
+        channel.summary = Some(format!(
+            "The release is on Friday.\n{}End of the release notes.",
+            "The staging run is complete.\n".repeat(22)
+        ));
+        report
+    }
+
     #[tokio::test]
-    async fn digest_view_lists_what_needs_you_and_the_top_channels() {
+    async fn digest_view_keeps_dense_sections_separate_and_details_readable() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
         let mut app = app_reading_general();
         app.update(Action::SetFocus(FocusPane::Guilds));
         app.update(Action::JumpTop);
         let effects = app.update(Action::OpenSelected);
-        let Some(Effect::GenerateDigest { job, request }) = effects.into_iter().next() else {
+        let Some(Effect::GenerateDigest { job, request, .. }) = effects.into_iter().next() else {
             unreachable!("opening the digest entry asks for a digest");
         };
 
-        let waiting = render_rows(&mut app, 120, 30);
+        let report = dense_daily_fixture(
+            request
+                .generate(HistorySource::Mock, None, |_, _, _| {})
+                .await,
+        );
+        let channel_name = report
+            .servers
+            .first()
+            .unwrap()
+            .channels
+            .first()
+            .unwrap()
+            .name
+            .clone();
+        let quiet = report.quiet.first().unwrap().clone();
+        app.update(Action::DigestReady {
+            job,
+            report,
+            brief: None,
+        });
+        let rows = render_rows(&mut app, 94, 74);
+        dump_frame("daily-followups", &rows);
+        for text in [
+            "Daily digest",
+            "Follow-ups 20",
+            "Channels",
+            "Quiet",
+            "Unanswered direct message",
+        ] {
+            assert!(rows.iter().any(|row| row.contains(text)), "missing {text}");
+        }
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("◆ Digest") || row.contains("Follow-up 20 has"))
+        );
+
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let tab = crate::map_runtime_event(&key(KeyCode::Tab), &mut app).unwrap();
+        app.update(tab);
+        let rows = render_rows(&mut app, 54, 24);
+        dump_frame("daily-channels-narrow", &rows);
+        assert!(rows.iter().any(|row| row.contains(&channel_name)));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("The release is on Friday."))
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("Follow-up 3 has") || row.contains("One line, at most"))
+        );
+        let footer = rows.last().unwrap();
+        assert!(footer.contains("esc back") && footer.contains("tab sections"));
+        let scroll = crate::map_runtime_event(&key(KeyCode::PageDown), &mut app).unwrap();
+        app.update(scroll);
+        let scroll = crate::map_runtime_event(&key(KeyCode::PageDown), &mut app).unwrap();
+        app.update(scroll);
+        assert!(
+            render_rows(&mut app, 54, 24)
+                .iter()
+                .any(|row| row.contains("End of the release notes."))
+        );
+
+        let quiet_tab = app
+            .mouse_targets
+            .rows
+            .iter()
+            .find_map(|(area, row)| {
+                let PaneRow::DigestReport(index) = row else {
+                    return None;
+                };
+                matches!(
+                    app.digest.report.as_ref()?.rows().nth(*index)?,
+                    crate::digest::DigestRow::Quiet(_)
+                )
+                .then_some(*area)
+            })
+            .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: quiet_tab.x,
+            row: quiet_tab.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let action = mouse_action(&app, click).unwrap();
+        app.update(action);
+        assert!(
+            render_rows(&mut app, 54, 24)
+                .iter()
+                .any(|row| row.contains(&quiet))
+        );
+    }
+
+    #[test]
+    fn daily_digest_loading_animates_the_full_body_and_shows_real_progress() {
+        use crate::digest::{DigestProgress, DigestStage};
+
+        let mut app = app_reading_general();
+        app.update(Action::SetFocus(FocusPane::Guilds));
+        app.update(Action::JumpTop);
+        let Some(Effect::GenerateDigest { job, .. }) =
+            app.update(Action::OpenSelected).into_iter().next()
+        else {
+            unreachable!("opening the digest starts a job");
+        };
+        app.update(Action::DigestProgress {
+            job,
+            progress: DigestProgress {
+                completed: 2,
+                total: 5,
+                stage: DigestStage::Summarizing {
+                    channel: "Rust Lang #general".into(),
+                    messages: 13,
+                    model: "local/test-model".into(),
+                },
+            },
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(94, 74)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let before = terminal.backend().to_string();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let after = terminal.backend().to_string();
+        assert_ne!(before, after, "the spinner must advance as frames draw");
+        for label in [
+            "Summarizing with AI",
+            "Rust Lang #general",
+            "13 messages · local/test-model",
+            "2 of 5 channels processed",
+            "esc back",
+        ] {
+            assert!(after.contains(label), "missing {label}");
+        }
+        assert!(!after.contains("◆ Digest"));
+        assert!(
+            after
+                .lines()
+                .position(|line| line.contains("Summarizing with AI"))
+                .unwrap()
+                > 25
+        );
+        app.update(Action::ShowMessages);
+        assert!(!app.digest_loading());
+    }
+
+    #[tokio::test]
+    async fn scoped_digest_keeps_the_brief_and_summary_in_one_reading_column() {
+        let mut app = app_reading_general();
+        let Some(Effect::GenerateDigest { job, request, .. }) =
+            app.update(Action::RegenerateDigest).into_iter().next()
+        else {
+            unreachable!("an open channel can start a scoped digest");
+        };
+        let waiting = render_rows(&mut app, 94, 74);
+        assert!(
+            waiting
+                .iter()
+                .any(|row| row.contains("general in Rust Lang · last 24h"))
+        );
         assert!(
             waiting
                 .iter()
                 .any(|row| row.contains("Reading channel history"))
         );
-
-        let report = request
-            .generate(HistorySource::Mock, None, |_, _, _| {})
+        let (mut report, brief) = request
+            .generate_with_brief(HistorySource::Mock, None, |_| {})
             .await;
-        app.update(Action::DigestReady { job, report });
-        let rows = render_rows(&mut app, 120, 30);
-        dump_frame("digest", &rows);
-
-        for text in ["NEEDS YOU", "TOP CHANNELS", "Rust Lang", "Tokio"] {
-            assert!(rows.iter().any(|row| row.contains(text)), "missing {text}");
-        }
-        // The open channel counts as read, so its mention is not repeated here.
-        assert!(rows.iter().any(|row| row.contains("NEEDS YOU  2")));
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("Unanswered direct message"))
+        report.needs_you.clear();
+        report.model = Some("local/test-summarizer".into());
+        report.servers.first_mut().unwrap().channels.first_mut().unwrap().summary = Some(
+            "The team moved the migration to Friday. A dry run on Thursday will verify the schema and check that the backup can be restored.".into(),
         );
-        let footer = rows.last().unwrap();
-        assert!(footer.starts_with(" DIGEST  j/k move"));
+        app.update(Action::DigestReady { job, report, brief });
+
+        for (width, height) in [(94, 74), (54, 25)] {
+            let rows = render_rows(&mut app, width, height);
+            dump_frame(&format!("scoped-{width}x{height}"), &rows);
+            let line_with = |label: &str| rows.iter().position(|row| row.contains(label)).unwrap();
+            let title = line_with("#general");
+            let brief = line_with("Brief");
+            let summary = line_with("Summary");
+            let body = line_with("The team moved");
+            assert!(title < brief && brief < summary && summary < body);
+            let column = |row: &str, text| row.split_once(text).map(|(prefix, _)| prefix.width());
+            assert_eq!(
+                column(&rows[title], "#general"),
+                column(&rows[summary], "Summary")
+            );
+            assert!(rows.iter().any(|row| row.contains("restored.")));
+            assert!(rows.last().unwrap().contains("esc back"));
+            assert!(
+                rows.iter()
+                    .all(|row| !row.contains("NEEDS YOU") && !row.contains("TOP CHANNELS"))
+            );
+        }
     }
 
     #[cfg(feature = "experimental-discord")]

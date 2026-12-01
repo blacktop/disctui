@@ -7,6 +7,10 @@ use crate::model::MessageRow;
 #[expect(dead_code, reason = "fields read by effect executor via pattern match")]
 pub enum Effect {
     Desktop(crate::message_actions::DesktopAction),
+    ListModels {
+        job: Instant,
+        cancel: tokio::sync::watch::Receiver<()>,
+    },
     LoadGuilds,
     LoadChannels {
         guild_id: String,
@@ -27,6 +31,13 @@ pub enum Effect {
     GenerateDigest {
         job: Instant,
         request: PreparedDigest,
+        cancel: Option<tokio::sync::watch::Receiver<()>>,
+    },
+    SpeakDigest {
+        job: Instant,
+        speaker: crate::speech::Speaker,
+        text: String,
+        cancel: tokio::sync::watch::Receiver<()>,
     },
     FetchAvatar {
         url: String,

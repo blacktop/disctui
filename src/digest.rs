@@ -162,6 +162,40 @@ pub struct PreparedDigest {
     window: Duration,
     cutoff_ms: u64,
     user_name: String,
+    spoken_scope: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DigestProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub stage: DigestStage,
+}
+
+#[derive(Debug, Clone)]
+pub enum DigestStage {
+    Reading(String),
+    Summarizing {
+        channel: String,
+        messages: usize,
+        model: String,
+    },
+    Assembling,
+}
+
+#[derive(Debug, Clone)]
+pub struct DigestTarget {
+    pub guild: GuildSummary,
+    pub channel: Option<ChannelSummary>,
+}
+
+impl DigestTarget {
+    pub fn label(&self) -> String {
+        self.channel.as_ref().map_or_else(
+            || self.guild.name.clone(),
+            |channel| format!("{} in {}", channel.name, self.guild.name),
+        )
+    }
 }
 
 impl PreparedDigest {
@@ -181,7 +215,30 @@ impl PreparedDigest {
             window: options.window,
             cutoff_ms: window_cutoff(options.window, now_ms),
             user_name,
+            spoken_scope: None,
         }
+    }
+
+    pub fn scoped(
+        target: &DigestTarget,
+        channels: &HashMap<String, Vec<ChannelSummary>>,
+        user_name: String,
+    ) -> Self {
+        let guilds = if target.channel.is_some() {
+            &[][..]
+        } else {
+            std::slice::from_ref(&target.guild)
+        };
+        let mut request = Self::new(guilds, channels, &DigestOptions::default(), user_name);
+        if let Some(channel) = &target.channel {
+            request.selection.candidates.push(Candidate {
+                guild_id: target.guild.id.clone(),
+                guild_name: target.guild.name.clone(),
+                channel: channel.clone(),
+            });
+        }
+        request.spoken_scope = Some(target.label());
+        request
     }
 
     pub async fn generate(
@@ -190,8 +247,39 @@ impl PreparedDigest {
         backend: Option<&SummarizerBackend>,
         mut on_read: impl FnMut(usize, usize, &str),
     ) -> DigestReport {
+        self.generate_with_brief(source, backend, |progress| {
+            if let DigestStage::Reading(channel) = &progress.stage {
+                on_read(progress.completed, progress.total, channel);
+            }
+        })
+        .await
+        .0
+    }
+
+    pub async fn generate_with_brief(
+        self,
+        source: HistorySource,
+        backend: Option<&SummarizerBackend>,
+        on_progress: impl FnMut(DigestProgress),
+    ) -> (DigestReport, Option<crate::speech::SpokenBrief>) {
+        let source = &source;
+        self.generate_from(
+            |id, cutoff| async move { source.history(&id, cutoff).await },
+            backend,
+            on_progress,
+        )
+        .await
+    }
+
+    async fn generate_from<Fut: std::future::Future<Output = Result<History>>>(
+        self,
+        mut read: impl FnMut(String, u64) -> Fut,
+        backend: Option<&SummarizerBackend>,
+        mut on_progress: impl FnMut(DigestProgress),
+    ) -> (DigestReport, Option<crate::speech::SpokenBrief>) {
         let total = self.selection.candidates.len();
         let mut activities = Vec::with_capacity(total);
+        let mut incomplete = false;
         for (index, candidate) in self.selection.candidates.into_iter().enumerate() {
             let channel = &candidate.channel;
             let label = format!(
@@ -200,8 +288,12 @@ impl PreparedDigest {
                 channel.kind.marker(),
                 channel.name
             );
-            on_read(index, total, &label);
-            let (history, error) = match source.history(&channel.id, self.cutoff_ms).await {
+            on_progress(DigestProgress {
+                completed: index,
+                total,
+                stage: DigestStage::Reading(label.clone()),
+            });
+            let (history, error) = match read(channel.id.clone(), self.cutoff_ms).await {
                 Ok(mut history) => {
                     let note = history.limit_note.take();
                     (history, note)
@@ -215,6 +307,7 @@ impl PreparedDigest {
                     (History::default(), Some("Could not load history".into()))
                 }
             };
+            incomplete |= error.is_some();
 
             let mut activity = ChannelActivity {
                 candidate,
@@ -227,6 +320,15 @@ impl PreparedDigest {
                 && activity.error.is_none()
                 && !activity.messages.is_empty()
             {
+                on_progress(DigestProgress {
+                    completed: index,
+                    total,
+                    stage: DigestStage::Summarizing {
+                        channel: label.clone(),
+                        messages: activity.messages.len(),
+                        model: backend.label(),
+                    },
+                });
                 let name = &activity.candidate.channel.name;
                 match backend
                     .summarize(name, &activity.messages, &self.user_name)
@@ -246,16 +348,26 @@ impl PreparedDigest {
             activities.push(activity);
         }
 
-        build_report(
-            &activities,
-            self.selection.quiet,
-            ReportMeta {
-                generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                window: window_label(self.window),
-                model: backend.map(SummarizerBackend::label),
-                user_name: self.user_name,
-            },
-        )
+        on_progress(DigestProgress {
+            completed: total,
+            total,
+            stage: DigestStage::Assembling,
+        });
+        let meta = ReportMeta {
+            generated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            window: window_label(self.window),
+            model: backend.map(SummarizerBackend::label),
+            user_name: self.user_name,
+        };
+        let report = if self.spoken_scope.is_some() {
+            build_report_with(&activities, self.selection.quiet, meta, scoped_attention)
+        } else {
+            build_report(&activities, self.selection.quiet, meta)
+        };
+        let brief = self.spoken_scope.map(|scope| {
+            crate::speech::SpokenBrief::from_history(&scope, &activities, &report, incomplete)
+        });
+        (report, brief)
     }
 }
 
@@ -601,9 +713,27 @@ pub enum DigestRow<'a> {
     Channel {
         server: &'a ServerDigest,
         channel: &'a ChannelEntry,
-        first_in_server: bool,
     },
     Quiet(&'a [String]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DigestSection {
+    Mentions,
+    FollowUps,
+    Channels,
+    Quiet,
+}
+
+impl DigestSection {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mentions => "Mentions",
+            Self::FollowUps => "Follow-ups",
+            Self::Channels => "Channels",
+            Self::Quiet => "Quiet",
+        }
+    }
 }
 
 impl DigestRow<'_> {
@@ -622,18 +752,28 @@ impl DigestReport {
             server
                 .channels
                 .iter()
-                .enumerate()
-                .map(move |(index, channel)| DigestRow::Channel {
-                    server,
-                    channel,
-                    first_in_server: index == 0,
-                })
+                .map(move |channel| DigestRow::Channel { server, channel })
         });
         self.needs_you
             .iter()
             .map(DigestRow::NeedsYou)
             .chain(channels)
             .chain((!self.quiet.is_empty()).then_some(DigestRow::Quiet(&self.quiet)))
+    }
+
+    pub fn sections(&self) -> impl Iterator<Item = (DigestSection, std::ops::Range<usize>)> {
+        let mentions = self.mentions_and_others().0.len();
+        let attention = self.needs_you.len();
+        let channels = attention.saturating_add(self.channel_count());
+        let end = channels.saturating_add(usize::from(!self.quiet.is_empty()));
+        [
+            (DigestSection::Mentions, 0..mentions),
+            (DigestSection::FollowUps, mentions..attention),
+            (DigestSection::Channels, attention..channels),
+            (DigestSection::Quiet, channels..end),
+        ]
+        .into_iter()
+        .filter(|(_, range)| !range.is_empty())
     }
 
     /// `needs_you` split in two: mentions of the user, which come first, and the rest.
@@ -694,20 +834,19 @@ fn items_from_digest(activity: &ChannelActivity, digest: &ChannelDigest) -> Vec<
     digest
         .todos
         .iter()
-        .map(|todo| {
-            let time = activity
+        .filter_map(|todo| {
+            let source = activity
                 .messages
                 .iter()
-                .find(|message| message.id == todo.message_id)
-                .map_or("", |message| message.timestamp.as_str());
-            needs_you_item(
+                .find(|message| message.id == todo.message_id)?;
+            Some(needs_you_item(
                 &activity.candidate,
-                &todo.author,
-                time,
-                &todo.snippet,
+                &source.author,
+                &source.timestamp,
+                &source.content,
                 &todo.reason,
-                &todo.message_id,
-            )
+                &source.id,
+            ))
         })
         .collect()
 }
@@ -779,6 +918,14 @@ fn needs_you_items(activity: &ChannelActivity, user_name: &str) -> Vec<NeedsYou>
     items
 }
 
+fn scoped_attention(activity: &ChannelActivity, user_name: &str) -> Vec<NeedsYou> {
+    let mut items = mention_items(activity, user_name);
+    if items.is_empty() {
+        items.extend(unanswered_dm(activity, user_name));
+    }
+    items
+}
+
 fn channel_entry(activity: &ChannelActivity) -> ChannelEntry {
     let channel = &activity.candidate.channel;
     ChannelEntry {
@@ -806,6 +953,15 @@ pub fn build_report(
     quiet: Vec<String>,
     meta: ReportMeta,
 ) -> DigestReport {
+    build_report_with(activities, quiet, meta, needs_you_items)
+}
+
+fn build_report_with(
+    activities: &[ChannelActivity],
+    quiet: Vec<String>,
+    meta: ReportMeta,
+    attention: fn(&ChannelActivity, &str) -> Vec<NeedsYou>,
+) -> DigestReport {
     let mut needs_you = Vec::new();
     let mut servers: Vec<ServerDigest> = Vec::new();
     let mut quiet = quiet;
@@ -819,7 +975,7 @@ pub fn build_report(
             continue;
         }
 
-        needs_you.extend(needs_you_items(activity, &meta.user_name));
+        needs_you.extend(attention(activity, &meta.user_name));
 
         let entry = channel_entry(activity);
         match servers
@@ -1204,6 +1360,219 @@ mod tests {
             model: None,
             user_name: "ferris".into(),
         }
+    }
+
+    fn spoken_targets() -> (DigestTarget, HashMap<String, Vec<ChannelSummary>>) {
+        let mut selected_channel = channel("c1", "release", None, 0);
+        selected_channel.muted = true;
+        let channels = HashMap::from([
+            (
+                "g1".into(),
+                vec![selected_channel.clone(), channel("c2", "design", None, 1)],
+            ),
+            ("g2".into(), vec![channel("c3", "release", None, 25)]),
+        ]);
+        (
+            DigestTarget {
+                guild: guild("g1", "Rust team"),
+                channel: Some(selected_channel),
+            },
+            channels,
+        )
+    }
+
+    async fn spoken_fixture() -> (Vec<String>, DigestReport, crate::speech::SpokenBrief) {
+        let (target, channels) = spoken_targets();
+        let mut fetched = Vec::new();
+        let mut progress = Vec::new();
+        let (report, brief) = PreparedDigest::scoped(&target, &channels, "ferris".into())
+            .generate_from(
+                |id, _| {
+                    let history = if id == "c1" {
+                        History {
+                            messages: vec![
+                                message(
+                                    "ask",
+                                    "Jules",
+                                    "Could you review the parser patch by Thursday?",
+                                ),
+                                message(
+                                    "decision",
+                                    "Sam",
+                                    "We decided to ship the parser on Friday.",
+                                ),
+                            ],
+                            mention_ids: HashSet::from(["ask".into()]),
+                            limit_note: None,
+                        }
+                    } else {
+                        History {
+                            messages: vec![message(
+                                "unrelated",
+                                "Sam",
+                                "@ferris unrelated mention",
+                            )],
+                            ..History::default()
+                        }
+                    };
+                    fetched.push(id);
+                    std::future::ready(Ok(history))
+                },
+                None,
+                |update| progress.push(update),
+            )
+            .await;
+        assert!(matches!(
+            progress.as_slice(),
+            [
+                DigestProgress {
+                    completed: 0,
+                    total: 1,
+                    stage: DigestStage::Reading(_)
+                },
+                DigestProgress {
+                    completed: 1,
+                    total: 1,
+                    stage: DigestStage::Assembling
+                }
+            ]
+        ));
+        (fetched, report, brief.unwrap())
+    }
+
+    #[tokio::test]
+    async fn scoped_brief_fetches_only_the_exact_channel_and_sends_the_grounded_script() {
+        let (fetched, report, brief) = spoken_fixture().await;
+        assert_eq!(fetched, ["c1"]);
+        assert_eq!(report.window, "last 24h");
+        assert_eq!(
+            brief.sources().collect::<Vec<_>>(),
+            [("c1", "ask"), ("c1", "decision")]
+        );
+        let script = brief.script();
+        assert_eq!(
+            script,
+            "release in Rust team, last 24 hours. Mention: Could you review the parser patch by Thursday? Decision: ship the parser on Friday."
+        );
+        assert!(script.split_whitespace().count() <= 90);
+
+        let mut speaker = tokio::process::Command::new("/bin/sh");
+        speaker.args([
+            "-c",
+            "input=$(cat); test \"$input\" = \"$1\"",
+            "fake-speaker",
+            &script,
+        ]);
+        let (_keep_alive, cancel) = tokio::sync::watch::channel(());
+        assert_eq!(
+            crate::speech::run_command(speaker, &script, cancel).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn server_scope_ranks_only_its_channels_and_reports_incomplete_history() {
+        let (mut target, channels) = spoken_targets();
+        target.channel = None;
+        let mut fetched = Vec::new();
+        let (report, brief) = PreparedDigest::scoped(&target, &channels, "ferris".into())
+            .generate_from(
+                |id, _| {
+                    fetched.push(id);
+                    std::future::ready(Err(color_eyre::eyre::eyre!("offline fixture")))
+                },
+                None,
+                |_| {},
+            )
+            .await;
+        assert_eq!(fetched, ["c2"]);
+        assert_eq!(report.quiet, Vec::<String>::new());
+        assert_eq!(report.channel_count(), 1);
+        assert!(
+            brief
+                .unwrap()
+                .script()
+                .contains("history is incomplete or unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_brief_bounds_long_claims_and_handles_an_empty_window() {
+        let (target, channels) = spoken_targets();
+        for count in [0, 5] {
+            let long = format!("Decision: {}", "scheduling detail ".repeat(100));
+            let (_, brief) = PreparedDigest::scoped(&target, &channels, "ferris".into())
+                .generate_from(
+                    |_, _| {
+                        std::future::ready(Ok(History {
+                            messages: (0..count)
+                                .map(|id| message(&id.to_string(), "Sam", &long))
+                                .collect(),
+                            ..History::default()
+                        }))
+                    },
+                    None,
+                    |_| {},
+                )
+                .await;
+            let brief = brief.unwrap();
+            assert_eq!(brief.sources().count(), count.min(3));
+            let script = brief.script();
+            assert!(script.split_whitespace().count() <= 90);
+            assert_eq!(script.contains("No activity in this window."), count == 0);
+        }
+    }
+
+    #[test]
+    fn routine_announcements_are_updates_in_the_scoped_brief() {
+        let release = message(
+            "m1",
+            "automation",
+            "<:rocket:1234567890> Version 2 is ready for testing.",
+        );
+        let activity = summarized(
+            activity(
+                candidate("g1", "Rust team", channel("c1", "releases", None, 0)),
+                vec![release],
+            ),
+            "m1",
+        );
+        let report = build_report_with(
+            std::slice::from_ref(&activity),
+            Vec::new(),
+            meta(),
+            scoped_attention,
+        );
+        assert_eq!(report.needs_you.len(), 0);
+        let brief =
+            crate::speech::SpokenBrief::from_history("releases", &[activity], &report, false);
+        assert_eq!(
+            brief.script(),
+            "releases, last 24 hours. Update: Version 2 is ready for testing."
+        );
+        assert_eq!(brief.sources().collect::<Vec<_>>(), [("c1", "m1")]);
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn play_spoken_fixture(speaker: crate::speech::Speaker) {
+        let (_, _, brief) = spoken_fixture().await;
+        let script = brief.script();
+        let (_keep_alive, cancel) = tokio::sync::watch::channel(());
+        assert_eq!(speaker.speak(&script, cancel).await, Ok(()), "{speaker:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "plays the synthetic digest through macOS say"]
+    async fn scoped_digest_say_smoke() {
+        play_spoken_fixture(crate::speech::Speaker::Say).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "plays the synthetic digest through voice-say"]
+    async fn scoped_digest_voice_say_smoke() {
+        play_spoken_fixture(crate::speech::Speaker::VoiceSay).await;
     }
 
     #[test]
@@ -1632,6 +2001,26 @@ mod tests {
             generated_at: "10:40".into(),
         });
         act
+    }
+
+    #[test]
+    fn daily_followups_require_a_source_and_display_the_original_message() {
+        let channel = channel("c1", "release", None, 0);
+        let quote = "Please review the migration by Thursday.";
+        let activity = activity(
+            candidate("g1", "Rust team", channel),
+            vec![message("m1", "Jules", quote)],
+        );
+        let missing = summarized(activity.clone(), "invented-id");
+        assert_eq!(
+            build_report(&[missing], Vec::new(), meta()).needs_you.len(),
+            0
+        );
+        let report = build_report(&[summarized(activity, "m1")], Vec::new(), meta());
+        let item = report.needs_you.first().unwrap();
+        assert_eq!(item.snippet, quote);
+        assert_eq!(item.author, "Jules");
+        assert_eq!(item.time, "10:35");
     }
 
     #[test]

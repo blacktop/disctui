@@ -125,7 +125,9 @@ DISCTUI_TOKEN=... disctui
 
 ## Daily digest
 
-In the TUI, press `1`, then `g` and Enter to open **◆ Digest** at the top of the server rail. Use `j` and `k` to browse, Enter to open the selected channel, `S` to regenerate the last 24 hours, or Esc to go back.
+Press Shift+S from the channel or message pane to hear a short digest of the open channel. From the server rail, Shift+S uses the open server and ranks its active channels. It covers the last 24 hours and shows the full report in the Digest view. Press Esc to stop playback and return to the conversation. On macOS it uses `say` by default. Set `digest_speaker = "voice-say"` in your config to use Voice.
+
+In the TUI, press `1`, then `g` and Enter to open **◆ Digest** at the top of the server rail. Use Tab to switch sections, `j` and `k` to select an item, and Page Up or Page Down to read longer details. Enter opens the selected channel, `S` regenerates the last 24 hours, and Esc goes back.
 
 `disctui digest` prints a summary of your most active channels and exits, so you can catch up without opening the TUI or Discord.
 
@@ -161,6 +163,8 @@ The extension picks the format: `.md` for Markdown, `.json` for JSON, anything e
 To get a digest every morning, run it from `cron` or a `launchd` agent with `digest_out` set or `--out`. It reads the token the same way the TUI does: `DISCTUI_TOKEN` first, then the Keychain.
 
 ## AI backends
+
+Press **Shift+M** in normal mode to choose from the configured OpenAI-compatible server's models. Use `j`/`k` or the arrow keys and Enter to select, or Esc to close the picker. The selection applies to future summaries and digests in the running session. The `ai_model` config setting sets the startup choice.
 
 Summaries work with a cloud model or a local one.
 

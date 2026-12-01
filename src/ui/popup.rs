@@ -2,9 +2,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Padding, Paragraph, Wrap};
 
-use crate::app::{BrowserPhase, SignInMode, SignInState, WebStage};
+use crate::app::{BrowserPhase, ModelPicker, SignInMode, SignInState, WebStage};
 use crate::ui::theme;
 
 const KEY_COLUMN_WIDTH: usize = 12;
@@ -53,6 +53,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 4] = [
             ("c / o", "Copy message text / open a web link"),
             ("i", "Write a message (esc when done)"),
             ("s", "Summarize unread messages"),
+            ("S", "Speak a digest for the open channel or server"),
             ("m", "Back to messages"),
             ("R", "Mark everything read"),
             ("r", "Refresh now"),
@@ -63,6 +64,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 4] = [
         "Session",
         &[
             ("Shift+C", "Connect or reconnect"),
+            ("Shift+M", "Choose a summarization model"),
             ("?", "Toggle this help"),
             ("q", "Quit (ctrl+c also works)"),
         ],
@@ -125,6 +127,81 @@ fn render_popup(
 /// Render the help overlay as a centered popup.
 pub fn render_help(frame: &mut Frame, area: Rect) {
     render_popup(frame, area, 52, "Keys", help_lines());
+}
+
+pub fn render_model_picker(
+    frame: &mut Frame,
+    area: Rect,
+    picker: &mut ModelPicker,
+    current: Option<&str>,
+) {
+    const TITLE: &str = "Summarization model";
+    let ModelPicker::Ready {
+        models,
+        selection,
+        confirm_visible,
+    } = picker
+    else {
+        let (line, escape) = if let ModelPicker::Failed(error) = picker {
+            (Line::styled(*error, theme::error()), "back")
+        } else {
+            (
+                Line::styled("Loading models from the configured server…", theme::dim()),
+                "cancel",
+            )
+        };
+        render_popup(
+            frame,
+            area,
+            70,
+            TITLE,
+            vec![line, key_line(&[("esc", escape)])],
+        );
+        return;
+    };
+    *confirm_visible = area.height >= 5 && area.width >= 20;
+    if !*confirm_visible {
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new("Resize to choose a model"), area);
+        return;
+    }
+    let height = u16::try_from(models.len())
+        .unwrap_or(u16::MAX)
+        .min(12)
+        .saturating_add(4);
+    let outer = centered(area, 76, height);
+    let block = popup_block(TITLE);
+    let [list_area, hint] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(block.inner(outer));
+    frame.render_widget(Clear, outer);
+    frame.render_widget(block, outer);
+
+    let row_width = usize::from(list_area.width.saturating_sub(2));
+    let items = models.iter().map(|model| {
+        let current = current == Some(model.as_str());
+        let suffix = if current { " · current" } else { "" };
+        ListItem::new(Line::from(vec![
+            Span::raw(crate::ui::truncate_name(
+                model,
+                row_width.saturating_sub(suffix.chars().count()),
+            )),
+            Span::styled(suffix, theme::dim()),
+        ]))
+    });
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_symbol("› ")
+            .highlight_style(theme::selected_row(true)),
+        list_area,
+        selection,
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::default(),
+            key_line(&[("j/k", "select"), ("enter", "use model"), ("esc", "cancel")]),
+        ]),
+        hint,
+    );
 }
 
 pub fn render_link_picker(

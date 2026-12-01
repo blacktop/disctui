@@ -43,3 +43,6 @@ ai_backend = "auto"
 # home directory. The format follows the extension: .md, .json, otherwise text.
 # `--out FILE` overrides it for one run, and `--out -` prints to the terminal.
 # digest_out = "~/digests/today.md"
+
+# Speaker for Shift+S scoped digests in the TUI. Use "voice-say" for Voice.
+# digest_speaker = "say"

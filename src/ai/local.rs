@@ -11,6 +11,80 @@ pub const DEFAULT_BASE_URL: &str = "http://localhost:1234/v1";
 pub const DEFAULT_MODEL: &str = "google/gemma-4-26b-a4b";
 /// Local models can take minutes on a long conversation.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+const MODEL_LIST_BYTES: usize = 256 * 1024;
+const MODEL_LIMIT: usize = 256;
+const MODEL_ID_LIMIT: usize = 256;
+
+pub async fn list_models(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, &'static str> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Could not initialize the model server client")?;
+    let mut request = client.get(url).timeout(MODEL_LIST_TIMEOUT);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| "Could not reach the model server")?;
+    if !response.status().is_success() {
+        return Err("The model server refused the model list request");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read the model list")?
+    {
+        if chunk.len() > MODEL_LIST_BYTES.saturating_sub(body.len()) {
+            return Err("The model list is too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    decode_models(&body)
+}
+
+fn decode_models(body: &[u8]) -> Result<Vec<String>, &'static str> {
+    #[derive(Deserialize)]
+    struct Models {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+
+    let response: Models = serde_json::from_slice(body)
+        .map_err(|_| "The model server returned an invalid model list")?;
+    let mut models: Vec<_> = response
+        .data
+        .into_iter()
+        .filter(|model| match model.kind.as_deref() {
+            Some(kind) => kind != "embedding",
+            None => !model.id.starts_with("text-embedding-"),
+        })
+        .map(|model| model.id)
+        .filter(|id| {
+            !id.trim().is_empty() && id.len() <= MODEL_ID_LIMIT && !id.chars().any(char::is_control)
+        })
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    models.truncate(MODEL_LIMIT);
+    if models.is_empty() {
+        Err("The model server has no models available")
+    } else {
+        Ok(models)
+    }
+}
 
 /// Summarizer for any OpenAI-compatible chat completions endpoint: LM Studio,
 /// Ollama, llama.cpp, or a hosted provider when an API key is set.
@@ -224,5 +298,26 @@ mod tests {
     fn empty_response_is_an_error() {
         let body = r#"{"choices": []}"#;
         assert!(LocalSummarizer::extract_text(body).is_err());
+    }
+
+    #[test]
+    fn model_list_keeps_exact_chat_ids_and_ignores_invalid_entries() {
+        let models = decode_models(
+            br#"{"data":[
+            {"id":"qwen/qwen3.8-27b"},
+            {"id":"thinkingmachines/inkling-2-mini"},
+            {"id":"qwen/qwen3.8-27b"},
+            {"id":"embedding", "type":"embedding"},
+            {"id":"text-embedding-nomic-fixture"},
+            {"id":"\u001b[31m"},
+            {"id":" "}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            models,
+            ["qwen/qwen3.8-27b", "thinkingmachines/inkling-2-mini"]
+        );
+        assert!(decode_models(br#"{"data":[]}"#).is_err());
     }
 }

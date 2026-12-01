@@ -16,6 +16,7 @@ mod message_actions;
 mod model;
 #[cfg(feature = "experimental-discord")]
 mod oauth;
+mod speech;
 mod status;
 mod store;
 mod transport;
@@ -236,6 +237,8 @@ async fn run(
     let mut app = App::new_with_avatars(avatars);
     app.store = Some(store);
     app.digest_include = config.digest_include();
+    app.digest_speaker = config.digest_speaker;
+    app.ai_backend = config.summarizer_backend();
     let (action_tx, mut action_rx) = mpsc::channel::<Action>(ACTION_CHANNEL_CAPACITY);
     let _control_socket = match control::listen(control::socket_path(), action_tx.clone()).await {
         Ok(guard) => guard,
@@ -250,7 +253,8 @@ async fn run(
     let mut program_status = status::Reporter::stdout();
     let mut term_events = event::stream(config.mouse);
     let mut tick = interval(config.tick_rate());
-    let ai_backend = config.summarizer_backend();
+    let mut animation = interval(std::time::Duration::from_millis(90));
+    animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
 
     #[cfg(feature = "experimental-discord")]
@@ -259,7 +263,7 @@ async fn run(
     discord.start(&mut app, &action_tx, cli.account);
     #[cfg(not(feature = "experimental-discord"))]
     {
-        start_mock_transport(&action_tx, ai_backend.as_ref());
+        start_mock_transport(&action_tx, app.ai_backend.as_ref());
     }
 
     loop {
@@ -275,7 +279,7 @@ async fn run(
                 #[cfg(feature = "experimental-discord")]
                 {
                     let effects = discord.finish_browser(&mut app, result);
-                    dispatch_effects(effects, &action_tx, ai_backend.as_ref(), discord.state.as_ref(), app.connection_state == ConnectionState::MockTransport);
+                    dispatch_effects(effects, &action_tx, app.ai_backend.as_ref(), discord.state.as_ref(), app.connection_state == ConnectionState::MockTransport);
                 }
                 #[cfg(not(feature = "experimental-discord"))]
                 let () = result;
@@ -283,6 +287,7 @@ async fn run(
             }
             Some(Ok(evt)) = term_events.next() => map_runtime_event(&evt, &mut app),
             Some(action) = action_rx.recv() => Some(action),
+            _ = animation.tick(), if app.digest_loading() => None,
             _ = tick.tick() => Some(Action::Tick),
         };
 
@@ -291,7 +296,6 @@ async fn run(
                 action,
                 &mut app,
                 &action_tx,
-                ai_backend.as_ref(),
                 #[cfg(feature = "experimental-discord")]
                 &mut discord,
             );
@@ -302,7 +306,6 @@ async fn run(
                 action,
                 &mut app,
                 &action_tx,
-                ai_backend.as_ref(),
                 #[cfg(feature = "experimental-discord")]
                 &mut discord,
             );
@@ -373,8 +376,11 @@ fn map_runtime_event(evt: &Event, app: &mut App) -> Option<Action> {
     }
 
     let mapped = event::map_terminal_event(evt, app.input_mode, app.focus);
-    if app.digest.visible {
+    if app.digest_visible() {
         return mapped.filter(|action| {
+            if app.digest.visible && matches!(action, Action::FocusNext | Action::FocusPrev) {
+                return true;
+            }
             matches!(
                 action,
                 Action::Quit
@@ -387,6 +393,7 @@ fn map_runtime_event(evt: &Event, app: &mut App) -> Option<Action> {
                     | Action::JumpBottom
                     | Action::OpenSelected
                     | Action::RegenerateDigest
+                    | Action::OpenModelPicker
                     | Action::ShowMessages
                     | Action::ToggleHelp
                     | Action::ReconnectTransport
@@ -403,7 +410,6 @@ fn process_action(
     action: Action,
     app: &mut App,
     tx: &mpsc::Sender<Action>,
-    ai_backend: Option<&SummarizerBackend>,
     #[cfg(feature = "experimental-discord")] discord: &mut DiscordRuntime,
 ) {
     #[cfg(feature = "experimental-discord")]
@@ -430,7 +436,7 @@ fn process_action(
     }
 
     #[cfg(feature = "experimental-discord")]
-    if handle_sign_in_action(&action, app, tx, ai_backend, discord) {
+    if handle_sign_in_action(&action, app, tx, discord) {
         return;
     }
 
@@ -458,7 +464,7 @@ fn process_action(
     dispatch_effects(
         effects,
         tx,
-        ai_backend,
+        app.ai_backend.as_ref(),
         #[cfg(feature = "experimental-discord")]
         discord.state.as_ref(),
         #[cfg(feature = "experimental-discord")]
@@ -477,7 +483,7 @@ fn handle_reconnect_action(
         return false;
     };
 
-    if app.link_picker.is_some() {
+    if app.link_picker.is_some() || app.model_picker.is_some() {
         return true;
     }
 
@@ -569,11 +575,46 @@ fn dispatch_effects(
 ) {
     for effect in effects {
         let effect = match effect {
+            Effect::ListModels { job, mut cancel } => {
+                let tx = tx.clone();
+                let endpoint = match ai_backend {
+                    Some(SummarizerBackend::Local {
+                        base_url, api_key, ..
+                    }) => Some((base_url.clone(), api_key.clone())),
+                    _ => None,
+                };
+                tokio::spawn(async move {
+                    let result = if let Some((base_url, api_key)) = endpoint {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.changed() => return,
+                            result = crate::ai::local::list_models(&base_url, api_key.as_deref()) => result,
+                        }
+                    } else {
+                        Err("The model picker needs an OpenAI-compatible backend")
+                    };
+                    let _ = tx.send(Action::ModelsListed { job, result }).await;
+                });
+                continue;
+            }
             Effect::Desktop(action) => {
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let result = action.run().await;
                     let _ = tx.send(Action::DesktopFinished(result)).await;
+                });
+                continue;
+            }
+            Effect::SpeakDigest {
+                job,
+                speaker,
+                text,
+                cancel,
+            } => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = speaker.speak(&text, cancel).await;
+                    let _ = tx.send(Action::DigestSpoken { job, result }).await;
                 });
                 continue;
             }
@@ -615,11 +656,28 @@ fn execute_effect_offline(
                 "Not connected. The message was not sent".into(),
             ));
         }
+        Effect::GenerateDigest {
+            job,
+            cancel: Some(_),
+            ..
+        } => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Action::DigestFailed {
+                        job,
+                        message: "Connect to Discord to load this digest",
+                    })
+                    .await;
+            });
+        }
         Effect::LoadGuilds
         | Effect::LoadChannels { .. }
         | Effect::LoadHistory { .. }
         | Effect::GenerateDigest { .. }
-        | Effect::Desktop(_) => {}
+        | Effect::Desktop(_)
+        | Effect::ListModels { .. }
+        | Effect::SpeakDigest { .. } => {}
     }
 }
 
@@ -666,7 +724,10 @@ fn execute_effect_mock(
                     .await;
             });
         }
-        Effect::Desktop(_) | Effect::SendMessage { .. } => {} // handled elsewhere
+        Effect::Desktop(_)
+        | Effect::SpeakDigest { .. }
+        | Effect::ListModels { .. }
+        | Effect::SendMessage { .. } => {} // handled elsewhere
         Effect::SummarizeChannel {
             channel_name,
             messages,
@@ -675,8 +736,12 @@ fn execute_effect_mock(
         } => {
             execute_summarize(tx, &channel_name, messages, &user_name, ai_backend);
         }
-        Effect::GenerateDigest { job, request } => {
-            execute_digest(tx, job, request, HistorySource::Mock, ai_backend);
+        Effect::GenerateDigest {
+            job,
+            request,
+            cancel,
+        } => {
+            execute_digest(tx, job, request, HistorySource::Mock, ai_backend, cancel);
         }
         Effect::FetchAvatar { url } => execute_fetch_avatar(tx, url),
     }
@@ -690,7 +755,10 @@ fn execute_effect_discord(
     ai_backend: Option<&SummarizerBackend>,
 ) {
     match effect {
-        Effect::Desktop(_) | Effect::LoadGuilds => {
+        Effect::Desktop(_)
+        | Effect::SpeakDigest { .. }
+        | Effect::ListModels { .. }
+        | Effect::LoadGuilds => {
             // Guilds arrive via GUILD_CREATE events, not loaded explicitly
         }
         Effect::LoadChannels { guild_id } => {
@@ -773,13 +841,18 @@ fn execute_effect_discord(
         } => {
             execute_summarize(tx, &channel_name, messages, &user_name, ai_backend);
         }
-        Effect::GenerateDigest { job, request } => {
+        Effect::GenerateDigest {
+            job,
+            request,
+            cancel,
+        } => {
             execute_digest(
                 tx,
                 job,
                 request,
                 HistorySource::Discord(ds.client.clone()),
                 ai_backend,
+                cancel,
             );
         }
         Effect::FetchAvatar { url } => execute_fetch_avatar(tx, url),
@@ -982,14 +1055,30 @@ fn execute_digest(
     request: PreparedDigest,
     source: HistorySource,
     backend: Option<&SummarizerBackend>,
+    cancel: Option<tokio::sync::watch::Receiver<()>>,
 ) {
     let tx = tx.clone();
     let backend = backend.cloned();
     tokio::spawn(async move {
-        let report = request
-            .generate(source, backend.as_ref(), |_, _, _| {})
-            .await;
-        let _ = tx.send(Action::DigestReady { job, report }).await;
+        let generate = request.generate_with_brief(source, backend.as_ref(), |progress| {
+            let _ = tx.try_send(Action::DigestProgress { job, progress });
+        });
+        let (report, brief) = if let Some(mut cancel) = cancel {
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                result = tokio::time::timeout(std::time::Duration::from_secs(120), generate) => {
+                    let Ok(result) = result else {
+                        let _ = tx.send(Action::DigestFailed { job, message: "Scoped digest timed out" }).await;
+                        return;
+                    };
+                    result
+                }
+            }
+        } else {
+            generate.await
+        };
+        let _ = tx.send(Action::DigestReady { job, report, brief }).await;
     });
 }
 
@@ -1130,7 +1219,6 @@ fn handle_sign_in_action(
     action: &Action,
     app: &mut App,
     tx: &mpsc::Sender<Action>,
-    ai_backend: Option<&SummarizerBackend>,
     discord: &mut DiscordRuntime,
 ) -> bool {
     if !app.has_sign_in() {
@@ -1176,7 +1264,7 @@ fn handle_sign_in_action(
         Action::CancelDiscordToken => {
             app.dismiss_sign_in();
             if !discord.transport_started {
-                start_mock_transport(tx, ai_backend);
+                start_mock_transport(tx, app.ai_backend.as_ref());
                 discord.transport_started = true;
             }
             app.connection_state = ConnectionState::MockTransport;
@@ -1336,7 +1424,7 @@ mod sign_in_tests {
             },
             Action::SummaryFailed("offline".into()),
         ] {
-            process_action(action, &mut app, &tx, None, &mut runtime);
+            process_action(action, &mut app, &tx, &mut runtime);
         }
         assert!(app.active_load_label().is_none());
         assert!(!app.summary_state.in_flight);
@@ -1554,7 +1642,6 @@ mod sign_in_tests {
             &Action::ShowTokenEntry,
             &mut app,
             &tx,
-            None,
             &mut discord
         ));
         assert!(app.sign_in_takes_text());
@@ -1564,7 +1651,6 @@ mod sign_in_tests {
             &Action::LeaveTokenEntry,
             &mut app,
             &tx,
-            None,
             &mut discord
         ));
         assert!(!app.sign_in_takes_text());
@@ -1595,7 +1681,6 @@ mod sign_in_tests {
             &Action::FocusNext,
             &mut app,
             &tx,
-            None,
             &mut discord
         ));
         assert_eq!(app.focus, focus);
@@ -1612,11 +1697,10 @@ mod sign_in_tests {
             Action::OpenChannel("c20".into()),
             &mut app,
             &tx,
-            None,
             &mut discord,
         );
         for _ in 0..200 {
-            process_action(Action::Tick, &mut app, &tx, None, &mut discord);
+            process_action(Action::Tick, &mut app, &tx, &mut discord);
         }
         assert!(
             rx.try_recv().is_err(),
@@ -1675,7 +1759,6 @@ mod sign_in_tests {
             &Action::CancelDiscordToken,
             &mut app,
             &tx,
-            None,
             &mut discord
         ));
         assert!(!app.has_sign_in());
@@ -1690,7 +1773,6 @@ mod sign_in_tests {
             &Action::ShowTokenEntry,
             &mut app,
             &tx,
-            None,
             &mut discord
         ));
         assert!(!app.has_sign_in());
@@ -1729,28 +1811,35 @@ mod digest_view_tests {
                 action,
                 &mut app,
                 &tx,
-                None,
                 #[cfg(feature = "experimental-discord")]
                 &mut discord,
             );
         }
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap();
-        let Some(action @ Action::DigestReady { .. }) = result else {
-            unreachable!("the digest worker should return a report");
-        };
+        let action = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(action) = rx.recv().await {
+                if matches!(action, Action::DigestReady { .. }) {
+                    return Some(action);
+                }
+                app.update(action);
+            }
+            None
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(app.digest.progress.is_some());
         app.update(action);
 
         let mut terminal = Terminal::new(TestBackend::new(116, 32)).unwrap();
         terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
         let screen = terminal.backend().to_string();
         for label in [
-            "◆ Digest",
-            "NEEDS YOU",
-            "TOP CHANNELS",
-            "QUIET",
-            "Nix/NixOS",
+            "Daily digest",
+            "Mentions",
+            "Follow-ups",
+            "Channels",
+            "Quiet",
+            "#general · Rust Lang",
         ] {
             assert!(screen.contains(label), "missing {label} in {screen}");
         }
